@@ -103,6 +103,24 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
     public static final String PROP_RFC9112_TRANSFER_ENCODING = "io.netty.handler.codec.http.rfc9112TransferEncoding";
     public static final boolean RFC9112_TRANSFER_ENCODING =
             SystemPropertyUtil.getBoolean(PROP_RFC9112_TRANSFER_ENCODING, true);
+    public static final String PROP_DEFAULT_STRICT_LINE_PARSING =
+            "io.netty.handler.codec.http.defaultStrictLineParsing";
+    public static final boolean DEFAULT_STRICT_LINE_PARSING =
+            SystemPropertyUtil.getBoolean(PROP_DEFAULT_STRICT_LINE_PARSING, true);
+
+    private static final Runnable THROW_INVALID_CHUNK_EXTENSION = new Runnable() {
+        @Override
+        public void run() {
+            throw new InvalidChunkExtensionException();
+        }
+    };
+
+    private static final Runnable THROW_INVALID_LINE_SEPARATOR = new Runnable() {
+        @Override
+        public void run() {
+            throw new InvalidLineSeparatorException();
+        }
+    };
 
     private static final String EMPTY_VALUE = "";
     private static final TransferEncodingNotAllowedException TRANSFER_ENCODING_NOT_ALLOWED =
@@ -118,6 +136,7 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
     private final boolean chunkedSupported;
     protected final boolean validateHeaders;
     private final boolean useRfc9112TransferEncoding;
+    private final Runnable defaultStrictCRLFCheck;
     private final HeaderParser headerParser;
     private final LineParser lineParser;
 
@@ -186,6 +205,18 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
     HttpObjectDecoder(
             boolean useRfc9112TransferEncoding, int maxInitialLineLength, int maxHeaderSize, int maxChunkSize,
             boolean chunkedSupported, boolean validateHeaders) {
+        this(useRfc9112TransferEncoding, DEFAULT_STRICT_LINE_PARSING, maxInitialLineLength, maxHeaderSize,
+                maxChunkSize, chunkedSupported, validateHeaders);
+    }
+
+    /**
+     * Creates a new instance with the specified parameters, overriding the process-wide
+     * {@value PROP_RFC9112_TRANSFER_ENCODING} and {@value PROP_DEFAULT_STRICT_LINE_PARSING} settings
+     * for this decoder.
+     */
+    HttpObjectDecoder(
+            boolean useRfc9112TransferEncoding, boolean strictLineParsing, int maxInitialLineLength,
+            int maxHeaderSize, int maxChunkSize, boolean chunkedSupported, boolean validateHeaders) {
         if (maxInitialLineLength <= 0) {
             throw new IllegalArgumentException(
                     "maxInitialLineLength must be a positive integer: " +
@@ -205,6 +236,7 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         this.chunkedSupported = chunkedSupported;
         this.validateHeaders = validateHeaders;
         this.useRfc9112TransferEncoding = useRfc9112TransferEncoding;
+        defaultStrictCRLFCheck = strictLineParsing ? THROW_INVALID_LINE_SEPARATOR : null;
         AppendableCharSequence seq = new AppendableCharSequence(128);
         lineParser = new LineParser(seq, maxInitialLineLength);
         headerParser = new HeaderParser(seq, maxHeaderSize);
@@ -224,7 +256,7 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
                 currentState = State.READ_INITIAL;
             }
             case READ_INITIAL: try {
-                AppendableCharSequence line = lineParser.parse(buffer);
+                AppendableCharSequence line = lineParser.parse(buffer, defaultStrictCRLFCheck);
                 if (line == null) {
                     return;
                 }
@@ -329,11 +361,11 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
                 return;
             }
             /**
-             * everything else after this point takes care of reading chunked content. basically, read chunk size,
+             * Everything else after this point takes care of reading chunked content. Basically, read chunk size,
              * read chunk, read and ignore the CRLF and repeat until 0
              */
             case READ_CHUNK_SIZE: try {
-                AppendableCharSequence line = lineParser.parse(buffer);
+                AppendableCharSequence line = lineParser.parse(buffer, THROW_INVALID_CHUNK_EXTENSION);
                 if (line == null) {
                     return;
                 }
@@ -368,16 +400,16 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
                 // fall-through
             }
             case READ_CHUNK_DELIMITER: {
-                final int wIdx = buffer.writerIndex();
-                int rIdx = buffer.readerIndex();
-                while (wIdx > rIdx) {
-                    byte next = buffer.getByte(rIdx++);
-                    if (next == HttpConstants.LF) {
+                if (buffer.readableBytes() >= 2) {
+                    int rIdx = buffer.readerIndex();
+                    if (buffer.getByte(rIdx) == HttpConstants.CR &&
+                            buffer.getByte(rIdx + 1) == HttpConstants.LF) {
+                        buffer.skipBytes(2);
                         currentState = State.READ_CHUNK_SIZE;
-                        break;
+                    } else {
+                        out.add(invalidChunk(buffer, new InvalidChunkTerminationException()));
                     }
                 }
-                buffer.readerIndex(rIdx);
                 return;
             }
             case READ_CHUNK_FOOTER: try {
@@ -547,7 +579,7 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         final HttpMessage message = this.message;
         final HttpHeaders headers = message.headers();
 
-        AppendableCharSequence line = headerParser.parse(buffer);
+        AppendableCharSequence line = headerParser.parse(buffer, defaultStrictCRLFCheck);
         if (line == null) {
             return null;
         }
@@ -567,7 +599,7 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
                     splitHeader(line);
                 }
 
-                line = headerParser.parse(buffer);
+                line = headerParser.parse(buffer, defaultStrictCRLFCheck);
                 if (line == null) {
                     return null;
                 }
@@ -786,7 +818,7 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
     }
 
     private LastHttpContent readTrailingHeaders(ByteBuf buffer) {
-        AppendableCharSequence line = headerParser.parse(buffer);
+        AppendableCharSequence line = headerParser.parse(buffer, defaultStrictCRLFCheck);
         if (line == null) {
             return null;
         }
@@ -825,7 +857,7 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
                     value = null;
                 }
 
-                line = headerParser.parse(buffer);
+                line = headerParser.parse(buffer, defaultStrictCRLFCheck);
                 if (line == null) {
                     return null;
                 }
@@ -973,6 +1005,8 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         private final AppendableCharSequence seq;
         private final int maxLength;
         private int size;
+        private Runnable strictCRLFCheck;
+        private boolean previousByteWasCR;
 
         HeaderParser(AppendableCharSequence seq, int maxLength) {
             this.seq = seq;
@@ -980,8 +1014,15 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         }
 
         public AppendableCharSequence parse(ByteBuf buffer) {
+            return parse(buffer, null);
+        }
+
+        public AppendableCharSequence parse(ByteBuf buffer, Runnable strictCRLFCheck) {
             final int oldSize = size;
             seq.reset();
+            // The line is always scanned from the current readerIndex, so the CR tracking starts over as well.
+            this.strictCRLFCheck = strictCRLFCheck;
+            previousByteWasCR = false;
             int i = buffer.forEachByte(this);
             if (i == -1) {
                 size = oldSize;
@@ -998,11 +1039,20 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         @Override
         public boolean process(byte value) throws Exception {
             char nextByte = (char) value;
-            if (nextByte == HttpConstants.CR) {
-                return true;
-            }
             if (nextByte == HttpConstants.LF) {
+                if (!previousByteWasCR && strictCRLFCheck != null) {
+                    // A Line Feed that is not preceded by a Carriage Return.
+                    strictCRLFCheck.run();
+                }
                 return false;
+            }
+            if (previousByteWasCR && strictCRLFCheck != null) {
+                // A Carriage Return that is not immediately followed by a Line Feed.
+                strictCRLFCheck.run();
+            }
+            previousByteWasCR = nextByte == HttpConstants.CR;
+            if (previousByteWasCR) {
+                return true;
             }
 
             if (++ size > maxLength) {
@@ -1029,9 +1079,9 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         }
 
         @Override
-        public AppendableCharSequence parse(ByteBuf buffer) {
+        public AppendableCharSequence parse(ByteBuf buffer, Runnable strictCRLFCheck) {
             reset();
-            return super.parse(buffer);
+            return super.parse(buffer, strictCRLFCheck);
         }
 
         @Override
