@@ -41,9 +41,49 @@ public class HttpHeadersTest {
                 "HTTP/ 1.1",
                 "HTTP/\r0.9",
                 "HTTP/\n1.1",
+                "/a\tHTTP/1.0",
+                "/admin\u0000/public",
+                "/a\u000Bb",
+                "/a\fb",
+                "/a\u001Bb",
+                "/a\u007Fb",
         };
         for (String token : tokens) {
             Assert.assertFalse(token, HttpHeaders.isEncodingSafeStartLineToken(token));
+        }
+    }
+
+    @Test
+    public void requestLineTokenValidationMustRejectAllControlCharactersSpaceAndDel() {
+        for (char c = 0; c <= 0x20; c++) {
+            Assert.assertFalse("0x" + Integer.toHexString(c), HttpHeaders.isEncodingSafeStartLineToken("/a" + c + "b"));
+        }
+        Assert.assertFalse(HttpHeaders.isEncodingSafeStartLineToken("/a\u007Fb"));
+    }
+
+    @Test
+    public void requestLineTokenValidationMustAcceptValidTokens() {
+        Assert.assertTrue(HttpHeaders.isEncodingSafeStartLineToken("/path/to/resource?q=1&r=2"));
+        Assert.assertTrue(HttpHeaders.isEncodingSafeStartLineToken("http://localhost/\u00e9"));
+        Assert.assertTrue(HttpHeaders.isEncodingSafeStartLineToken(""));
+    }
+
+    @Test
+    public void defaultHttpRequestMustRejectControlCharactersInUri() {
+        String[] ctls = { "\t", "\u0000", "\u000B", "\f", "\u001B", "\u007F" };
+        for (String ctl : ctls) {
+            try {
+                new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/a" + ctl + "HTTP/1.0");
+                Assert.fail("DefaultHttpRequest accepted 0x" + Integer.toHexString(ctl.charAt(0)));
+            } catch (IllegalArgumentException expected) {
+                // expected
+            }
+            try {
+                new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/a" + ctl + "HTTP/1.0");
+                Assert.fail("DefaultFullHttpRequest accepted 0x" + Integer.toHexString(ctl.charAt(0)));
+            } catch (IllegalArgumentException expected) {
+                // expected
+            }
         }
     }
 
