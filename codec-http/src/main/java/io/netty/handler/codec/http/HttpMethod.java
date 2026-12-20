@@ -111,7 +111,6 @@ public class HttpMethod implements Comparable<HttpMethod> {
             throw new NullPointerException("name");
         }
 
-        name = name.trim();
         if (name.isEmpty()) {
             throw new IllegalArgumentException("empty name");
         }
@@ -143,7 +142,6 @@ public class HttpMethod implements Comparable<HttpMethod> {
             throw new NullPointerException("name");
         }
 
-        name = name.trim();
         if (name.isEmpty()) {
             throw new IllegalArgumentException("empty name");
         }
