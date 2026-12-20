@@ -15,6 +15,7 @@
  */
 package io.netty.handler.codec.spdy;
 
+import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.TooLongFrameException;
 import io.netty.handler.codec.http.FullHttpMessage;
@@ -25,11 +26,116 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Queue;
 
+import static io.netty.handler.codec.spdy.SpdyHeaders.HttpNames.HOST;
+import static io.netty.handler.codec.spdy.SpdyHeaders.HttpNames.METHOD;
+import static io.netty.handler.codec.spdy.SpdyHeaders.HttpNames.PATH;
+import static io.netty.handler.codec.spdy.SpdyHeaders.HttpNames.SCHEME;
+import static io.netty.handler.codec.spdy.SpdyHeaders.HttpNames.VERSION;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 public class SpdyHttpDecoderTest {
+
+    private static final int STREAM_ID = 1;
+
+    private final Map<Integer, FullHttpMessage> messageMap = new HashMap<Integer, FullHttpMessage>();
+
+    private SpdyHttpDecoder newDecoder(int maxContentLength) {
+        return new SpdyHttpDecoder(SpdyVersion.SPDY_3_1, maxContentLength, messageMap, true);
+    }
+
+    private static SpdySynStreamFrame newSynStreamFrame() {
+        SpdySynStreamFrame frame = new DefaultSpdySynStreamFrame(STREAM_ID, 0, (byte) 0);
+        frame.headers().set(METHOD, "POST");
+        frame.headers().set(PATH, "/");
+        frame.headers().set(VERSION, "HTTP/1.1");
+        frame.headers().set(HOST, "localhost");
+        frame.headers().set(SCHEME, "https");
+        frame.setLast(false);
+        return frame;
+    }
+
+    @Test
+    public void testDuplicateSynStreamReleasesPreviousMessage() {
+        EmbeddedChannel ch = new EmbeddedChannel(newDecoder(1024));
+        assertFalse(ch.writeInbound(newSynStreamFrame()));
+        FullHttpMessage first = messageMap.get(STREAM_ID);
+        assertNotNull(first);
+        assertEquals(1, first.refCnt());
+
+        assertFalse(ch.writeInbound(newSynStreamFrame()));
+        assertEquals(0, first.refCnt());
+
+        FullHttpMessage second = messageMap.get(STREAM_ID);
+        assertNotNull(second);
+        assertEquals(1, second.refCnt());
+
+        assertFalse(finishAndReleaseAll(ch));
+        assertEquals(0, second.refCnt());
+    }
+
+    @Test
+    public void testRstStreamReleasesPendingMessage() {
+        EmbeddedChannel ch = new EmbeddedChannel(newDecoder(1024));
+        assertFalse(ch.writeInbound(newSynStreamFrame()));
+        FullHttpMessage pending = messageMap.get(STREAM_ID);
+        assertNotNull(pending);
+
+        assertFalse(ch.writeInbound(new DefaultSpdyRstStreamFrame(STREAM_ID, SpdyStreamStatus.CANCEL)));
+        assertEquals(0, pending.refCnt());
+        assertTrue(messageMap.isEmpty());
+
+        assertFalse(finishAndReleaseAll(ch));
+    }
+
+    @Test
+    public void testHandlerRemovedReleasesPendingMessages() {
+        SpdyHttpDecoder decoder = newDecoder(1024);
+        EmbeddedChannel ch = new EmbeddedChannel(decoder);
+        assertFalse(ch.writeInbound(newSynStreamFrame()));
+        FullHttpMessage pending = messageMap.get(STREAM_ID);
+        assertNotNull(pending);
+
+        ch.pipeline().remove(decoder);
+        assertEquals(0, pending.refCnt());
+        assertTrue(messageMap.isEmpty());
+
+        assertFalse(finishAndReleaseAll(ch));
+    }
+
+    @Test
+    public void testChannelInactiveReleasesPendingMessages() {
+        EmbeddedChannel ch = new EmbeddedChannel(newDecoder(1024));
+        assertFalse(ch.writeInbound(newSynStreamFrame()));
+        FullHttpMessage pending = messageMap.get(STREAM_ID);
+        assertNotNull(pending);
+
+        assertFalse(finishAndReleaseAll(ch));
+        assertEquals(0, pending.refCnt());
+        assertTrue(messageMap.isEmpty());
+    }
+
+    @Test
+    public void testContentLengthExceededReleasesPendingMessage() {
+        EmbeddedChannel ch = new EmbeddedChannel(newDecoder(4));
+        assertFalse(ch.writeInbound(newSynStreamFrame()));
+        FullHttpMessage pending = messageMap.get(STREAM_ID);
+        assertNotNull(pending);
+
+        try {
+            ch.writeInbound(new DefaultSpdyDataFrame(STREAM_ID, Unpooled.wrappedBuffer(new byte[8])));
+            fail();
+        } catch (TooLongFrameException expected) {
+            // expected
+        }
+        assertEquals(0, pending.refCnt());
+        assertTrue(messageMap.isEmpty());
+
+        assertFalse(finishAndReleaseAll(ch));
+    }
 
     /**
      * A non-final SYN_STREAM buffers a request while its body/trailers arrive later. Prior to the

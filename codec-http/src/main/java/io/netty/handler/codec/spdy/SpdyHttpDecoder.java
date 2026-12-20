@@ -28,6 +28,7 @@ import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.util.ReferenceCountUtil;
 import io.netty.util.collection.IntObjectHashMap;
 import io.netty.util.collection.IntObjectMap;
 
@@ -134,6 +135,27 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
         this.validateHeaders = validateHeaders;
     }
 
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        releaseMessages();
+        super.channelInactive(ctx);
+    }
+
+    @Override
+    public void handlerRemoved(ChannelHandlerContext ctx) throws Exception {
+        releaseMessages();
+        super.handlerRemoved(ctx);
+    }
+
+    private void releaseMessages() {
+        // Release any outstanding messages from the map
+        for (Map.Entry<Integer, FullHttpMessage> entry : messageMap.entrySet()) {
+            ReferenceCountUtil.safeRelease(entry.getValue());
+        }
+        messageMap.clear();
+        headerSizeMap.clear();
+    }
+
     protected FullHttpMessage putMessage(int streamId, FullHttpMessage message) {
         return messageMap.put(streamId, message);
     }
@@ -188,8 +210,9 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
                     return;
                 }
 
+                FullHttpRequest httpRequestWithEntity = null;
                 try {
-                    FullHttpRequest httpRequestWithEntity = createHttpRequest(spdyVersion, spdySynStreamFrame);
+                    httpRequestWithEntity = createHttpRequest(spdyVersion, spdySynStreamFrame);
 
                     // Set the Stream-ID, Associated-To-Stream-ID, and Priority as headers
                     SpdyHttpHeaders.setStreamId(httpRequestWithEntity, streamId);
@@ -197,8 +220,11 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
                     SpdyHttpHeaders.setPriority(httpRequestWithEntity, spdySynStreamFrame.priority());
 
                     out.add(httpRequestWithEntity);
-
+                    httpRequestWithEntity = null;
                 } catch (Exception e) {
+                    if (httpRequestWithEntity != null) {
+                        httpRequestWithEntity.release();
+                    }
                     SpdyRstStreamFrame spdyRstStreamFrame =
                         new DefaultSpdyRstStreamFrame(streamId, SpdyStreamStatus.PROTOCOL_ERROR);
                     ctx.writeAndFlush(spdyRstStreamFrame);
@@ -219,19 +245,28 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
                     return;
                 }
 
+                FullHttpRequest httpRequestWithEntity = null;
                 try {
-                    FullHttpRequest httpRequestWithEntity = createHttpRequest(spdyVersion, spdySynStreamFrame);
+                    httpRequestWithEntity = createHttpRequest(spdyVersion, spdySynStreamFrame);
 
                     // Set the Stream-ID as a header
                     SpdyHttpHeaders.setStreamId(httpRequestWithEntity, streamId);
 
                     if (spdySynStreamFrame.isLast()) {
                         out.add(httpRequestWithEntity);
+                        httpRequestWithEntity = null;
                     } else {
                         // Request body will follow in a series of Data Frames
-                        putMessage(streamId, httpRequestWithEntity);
+                        FullHttpMessage old = putMessage(streamId, httpRequestWithEntity);
+                        httpRequestWithEntity = null;
+                        if (old != null) {
+                            old.release();
+                        }
                     }
                 } catch (Exception e) {
+                    if (httpRequestWithEntity != null) {
+                        httpRequestWithEntity.release();
+                    }
                     // If a client sends a SYN_STREAM without all of the getMethod, url (host and path),
                     // scheme, and version headers the server must reply with a HTTP 400 BAD REQUEST reply.
                     // Also sends HTTP 400 BAD REQUEST reply if header name/value pairs are invalid
@@ -257,9 +292,9 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
                 return;
             }
 
+            FullHttpResponse httpResponseWithEntity = null;
             try {
-                FullHttpResponse httpResponseWithEntity =
-                        createHttpResponse(ctx, spdyVersion, spdySynReplyFrame, validateHeaders);
+                httpResponseWithEntity = createHttpResponse(ctx, spdyVersion, spdySynReplyFrame, validateHeaders);
 
                 // Set the Stream-ID as a header
                 SpdyHttpHeaders.setStreamId(httpResponseWithEntity, streamId);
@@ -267,11 +302,19 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
                 if (spdySynReplyFrame.isLast()) {
                     HttpHeaders.setContentLength(httpResponseWithEntity, 0);
                     out.add(httpResponseWithEntity);
+                    httpResponseWithEntity = null;
                 } else {
                     // Response body will follow in a series of Data Frames
-                    putMessage(streamId, httpResponseWithEntity);
+                    FullHttpMessage old = putMessage(streamId, httpResponseWithEntity);
+                    httpResponseWithEntity = null;
+                    if (old != null) {
+                        old.release();
+                    }
                 }
             } catch (Exception e) {
+                if (httpResponseWithEntity != null) {
+                    httpResponseWithEntity.release();
+                }
                 // If a client receives a SYN_REPLY without valid getStatus and version headers
                 // the client must reply with a RST_STREAM frame indicating a PROTOCOL_ERROR
                 SpdyRstStreamFrame spdyRstStreamFrame =
@@ -307,11 +350,19 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
                         if (spdyHeadersFrame.isLast()) {
                             HttpHeaders.setContentLength(fullHttpMessage, 0);
                             out.add(fullHttpMessage);
+                            fullHttpMessage = null;
                         } else {
                             // Response body will follow in a series of Data Frames
-                            putMessage(streamId, fullHttpMessage);
+                            FullHttpMessage old = putMessage(streamId, fullHttpMessage);
+                            fullHttpMessage = null;
+                            if (old != null) {
+                                old.release();
+                            }
                         }
                     } catch (Exception e) {
+                        if (fullHttpMessage != null) {
+                            fullHttpMessage.release();
+                        }
                         // If a client receives a SYN_REPLY without valid getStatus and version headers
                         // the client must reply with a RST_STREAM frame indicating a PROTOCOL_ERROR
                         SpdyRstStreamFrame spdyRstStreamFrame =
@@ -353,7 +404,10 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
 
             if (spdyHeadersFrame.isLast()) {
                 HttpHeaders.setContentLength(fullHttpMessage, fullHttpMessage.content().readableBytes());
-                removeMessage(streamId);
+                FullHttpMessage removed = removeMessage(streamId);
+                if (removed != null && removed != fullHttpMessage) {
+                    removed.release();
+                }
                 out.add(fullHttpMessage);
             }
         } else if (msg instanceof SpdyDataFrame) {
@@ -369,7 +423,11 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
 
             ByteBuf content = fullHttpMessage.content();
             if (content.readableBytes() > maxContentLength - spdyDataFrame.content().readableBytes()) {
-                removeMessage(streamId);
+                FullHttpMessage removed = removeMessage(streamId);
+                if (removed != null && removed != fullHttpMessage) {
+                    removed.release();
+                }
+                fullHttpMessage.release();
                 throw new TooLongFrameException(
                         "HTTP content length exceeded " + maxContentLength + " bytes.");
             }
@@ -380,7 +438,10 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
 
             if (spdyDataFrame.isLast()) {
                 HttpHeaders.setContentLength(fullHttpMessage, content.readableBytes());
-                removeMessage(streamId);
+                FullHttpMessage removed = removeMessage(streamId);
+                if (removed != null && removed != fullHttpMessage) {
+                    removed.release();
+                }
                 out.add(fullHttpMessage);
             }
 
@@ -388,7 +449,10 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
 
             SpdyRstStreamFrame spdyRstStreamFrame = (SpdyRstStreamFrame) msg;
             int streamId = spdyRstStreamFrame.streamId();
-            removeMessage(streamId);
+            FullHttpMessage removed = removeMessage(streamId);
+            if (removed != null) {
+                removed.release();
+            }
         }
     }
 
