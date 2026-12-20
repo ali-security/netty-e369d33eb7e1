@@ -50,6 +50,7 @@ public class DefaultHttpRequest extends DefaultHttpMessage implements HttpReques
         if (uri == null) {
             throw new NullPointerException("uri");
         }
+        HttpHeaders.validateRequestLineTokens(uri);
         this.method = method;
         this.uri = uri;
     }
@@ -78,6 +79,7 @@ public class DefaultHttpRequest extends DefaultHttpMessage implements HttpReques
         if (uri == null) {
             throw new NullPointerException("uri");
         }
+        HttpHeaders.validateRequestLineTokens(uri);
         this.uri = uri;
         return this;
     }
