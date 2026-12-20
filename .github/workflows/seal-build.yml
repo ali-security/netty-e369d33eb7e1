@@ -1,0 +1,61 @@
+name: seal-build
+
+# Upstream netty 4.0.27.Final ships no GitHub Actions CI; its .travis.yml (oraclejdk7,
+# openjdk7) only runs `mvn clean install -Pfull -DskipTests`, and the release jar was built
+# on JDK 1.7.0_75 (its Build-Jdk). setup-java cannot provision JDK 7 on ubuntu-latest, so
+# this workflow builds and tests on JDK 8, which the root pom's enforcer allows ([1.7.0,))
+# and which compiles the 1.6 source/target the pom sets. It mirrors the 4.1.30.Final+sp1p1
+# seal-build codec-http job. 4.0.27 has no Maven wrapper, so the runner's mvn is used.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  # Static style and pom-formatting gates only; the animal-sniffer Java 6 API check still runs.
+  GATE_SKIPS: -Dcheckstyle.skip=true -Dxml.skip=true
+  MVN: mvn -B -e -V
+
+jobs:
+  codec-http:
+    name: build + test netty-codec-http (JDK 8, -Pleak)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: "8"
+          cache: maven
+      - name: Install codec-http dependencies
+        run: $MVN install -pl codec-http -am -DskipTests $GATE_SKIPS
+      - name: Test netty-codec-http with paranoid leak detection
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -o pipefail
+          FILTER_ARGS=""
+          if [ -n "$TEST_FILTER" ]; then
+            FILTER_ARGS="-Dtest=$TEST_FILTER -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false"
+          fi
+          $MVN -Pleak clean install -pl codec-http $GATE_SKIPS $FILTER_ARGS 2>&1 | tee "$RUNNER_TEMP/build-leak.output"
+          if grep -q 'LEAK:' "$RUNNER_TEMP/build-leak.output" || grep -rqs 'LEAK:' codec-http/target/surefire-reports; then
+            echo "Leak detected, please inspect build log"
+            exit 1
+          fi
+          echo "No Leak detected"
+      - name: Upload netty-codec-http jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-http
+          path: codec-http/target/netty-codec-http-4.0.27.Final.jar
+          if-no-files-found: error
+      - name: Test report (counts and skipped tests with reasons)
+        if: always()
+        run: python3 .github/workflows/seal-test-report.py codec-http
