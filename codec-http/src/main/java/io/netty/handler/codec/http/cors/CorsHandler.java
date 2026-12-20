@@ -36,6 +36,10 @@ import static io.netty.util.ReferenceCountUtil.release;
  * <p>
  * This handler can be configured using a {@link CorsConfig}, please
  * refer to this class for details about the configuration options available.
+ * <p>
+ * If CORS support is enabled for the {@link CorsConfig}, every response written
+ * by this handler will carry {@code Vary: Origin}, including responses to requests without
+ * {@code Origin} header or with an origin that is not allowed.
  */
 public class CorsHandler extends ChannelDuplexHandler {
 
@@ -93,6 +97,7 @@ public class CorsHandler extends ChannelDuplexHandler {
         if (origin != null) {
             if ("null".equals(origin) && config.isNullOriginAllowed()) {
                 setAnyOrigin(response);
+                setVaryHeader(response);
                 return true;
             }
             if (config.isAnyOriginSupported()) {
@@ -192,6 +197,7 @@ public class CorsHandler extends ChannelDuplexHandler {
                 setAllowHeaders(response);
                 setExposeHeaders(response);
             }
+            setVaryHeader(response);
         }
         ctx.writeAndFlush(msg, promise);
     }
