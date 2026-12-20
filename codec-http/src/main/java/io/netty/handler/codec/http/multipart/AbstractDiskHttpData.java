@@ -18,6 +18,7 @@ package io.netty.handler.codec.http.multipart;
 import io.netty.buffer.ByteBuf;
 import io.netty.handler.codec.http.HttpConstants;
 import io.netty.util.internal.EmptyArrays;
+import io.netty.util.internal.PlatformDependent;
 import io.netty.util.internal.logging.InternalLogger;
 import io.netty.util.internal.logging.InternalLoggerFactory;
 
@@ -26,6 +27,9 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Array;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.Charset;
@@ -38,6 +42,44 @@ import static io.netty.buffer.Unpooled.*;
 public abstract class AbstractDiskHttpData extends AbstractHttpData {
 
     private static final InternalLogger logger = InternalLoggerFactory.getInstance(AbstractDiskHttpData.class);
+
+    // java.nio.file is resolved reflectively because this module must stay Java 6 compatible.
+    private static final Method FILES_CREATE_TEMP_FILE;
+    private static final Method FILES_CREATE_TEMP_FILE_IN_DIRECTORY;
+    private static final Method FILE_TO_PATH;
+    private static final Method PATH_TO_FILE;
+    private static final Object NO_FILE_ATTRIBUTES;
+
+    static {
+        Method createTempFile = null;
+        Method createTempFileInDirectory = null;
+        Method toPath = null;
+        Method toFile = null;
+        Object noFileAttributes = null;
+        if (PlatformDependent.javaVersion() >= 7) {
+            try {
+                Class<?> filesClass = Class.forName("java.nio.file.Files");
+                Class<?> pathClass = Class.forName("java.nio.file.Path");
+                Class<?> fileAttributeClass = Class.forName("java.nio.file.attribute.FileAttribute");
+                noFileAttributes = Array.newInstance(fileAttributeClass, 0);
+                Class<?> fileAttributeArrayClass = noFileAttributes.getClass();
+                createTempFileInDirectory = filesClass.getMethod("createTempFile",
+                        pathClass, String.class, String.class, fileAttributeArrayClass);
+                toPath = File.class.getMethod("toPath");
+                toFile = pathClass.getMethod("toFile");
+                createTempFile = filesClass.getMethod("createTempFile",
+                        String.class, String.class, fileAttributeArrayClass);
+            } catch (Throwable cause) {
+                logger.debug("java.nio.file.Files.createTempFile not available, using File.createTempFile", cause);
+                createTempFile = null;
+            }
+        }
+        FILES_CREATE_TEMP_FILE = createTempFile;
+        FILES_CREATE_TEMP_FILE_IN_DIRECTORY = createTempFileInDirectory;
+        FILE_TO_PATH = toPath;
+        PATH_TO_FILE = toFile;
+        NO_FILE_ATTRIBUTES = noFileAttributes;
+    }
 
     protected File file;
     private boolean isRenamed;
@@ -103,6 +145,9 @@ public abstract class AbstractDiskHttpData extends AbstractHttpData {
      * directory are not readable by other local users.
      */
     private static File createTempFile(String prefix, String suffix, File directory) throws IOException {
+        if (FILES_CREATE_TEMP_FILE != null) {
+            return createTempFileJava7(prefix, suffix, directory);
+        }
         final File file;
         if (directory == null) {
             file = File.createTempFile(prefix, suffix);
@@ -118,6 +163,36 @@ public abstract class AbstractDiskHttpData extends AbstractHttpData {
             throw new IOException("Failed to set permissions on temporary file " + file);
         }
         return file;
+    }
+
+    /**
+     * Calls {@code java.nio.file.Files.createTempFile}, which creates the file with owner-only permissions.
+     */
+    private static File createTempFileJava7(String prefix, String suffix, File directory) throws IOException {
+        try {
+            Object path;
+            if (directory == null) {
+                path = FILES_CREATE_TEMP_FILE.invoke(null, prefix, suffix, NO_FILE_ATTRIBUTES);
+            } else {
+                path = FILES_CREATE_TEMP_FILE_IN_DIRECTORY.invoke(null,
+                        FILE_TO_PATH.invoke(directory), prefix, suffix, NO_FILE_ATTRIBUTES);
+            }
+            return (File) PATH_TO_FILE.invoke(path);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof IOException) {
+                throw (IOException) cause;
+            }
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw new IOException(cause);
+        } catch (IllegalAccessException e) {
+            throw new IOException(e);
+        }
     }
 
     @Override

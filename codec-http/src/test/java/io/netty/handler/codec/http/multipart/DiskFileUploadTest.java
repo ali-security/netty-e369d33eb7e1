@@ -1,0 +1,150 @@
+/*
+ * Copyright 2016 The Netty Project
+ *
+ * The Netty Project licenses this file to you under the Apache License,
+ * version 2.0 (the "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at:
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ */
+package io.netty.handler.codec.http.multipart;
+
+import io.netty.buffer.Unpooled;
+import io.netty.handler.codec.DecoderResult;
+import io.netty.handler.codec.http.DefaultHttpRequest;
+import io.netty.handler.codec.http.DefaultLastHttpContent;
+import io.netty.handler.codec.http.HttpHeaders;
+import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpVersion;
+import io.netty.util.CharsetUtil;
+import io.netty.util.internal.PlatformDependent;
+import org.junit.Test;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Set;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
+
+public class DiskFileUploadTest {
+
+    @Test
+    public void testTempFileIsOnlyAccessibleByOwner() throws IOException {
+        DiskFileUpload f =
+                new DiskFileUpload("d1", "d1", "application/json", null, null, 100);
+        try {
+            f.addContent(Unpooled.wrappedBuffer(new byte[] { 1, 2, 3, 4 }), false);
+            f.addContent(Unpooled.wrappedBuffer(new byte[] { 5, 6, 7, 8 }), true);
+            assertEquals(8, f.getFile().length());
+            assertOnlyOwnerCanAccess(f.getFile());
+        } finally {
+            f.delete();
+        }
+    }
+
+    @Test
+    public void testTempFileInBaseDirectoryIsOnlyAccessibleByOwner() throws IOException {
+        String oldBaseDirectory = DiskFileUpload.baseDirectory;
+        DiskFileUpload.baseDirectory = System.getProperty("java.io.tmpdir");
+        DiskFileUpload f =
+                new DiskFileUpload("d1", "d1", "application/json", null, null, 100);
+        try {
+            f.setContent(Unpooled.wrappedBuffer(new byte[] { 1, 2, 3, 4 }));
+            assertEquals(new File(DiskFileUpload.baseDirectory).getCanonicalFile(),
+                    f.getFile().getParentFile().getCanonicalFile());
+            assertOnlyOwnerCanAccess(f.getFile());
+        } finally {
+            f.delete();
+            DiskFileUpload.baseDirectory = oldBaseDirectory;
+        }
+    }
+
+    @Test
+    public void testDiskAttributeTempFileIsOnlyAccessibleByOwner() throws IOException {
+        DiskAttribute attribute = new DiskAttribute("d1");
+        try {
+            attribute.setValue("secret");
+            assertOnlyOwnerCanAccess(attribute.getFile());
+        } finally {
+            attribute.delete();
+        }
+    }
+
+    @Test
+    public void testDecodedMultipartUploadIsOnlyAccessibleByOwner() throws IOException {
+        final String boundary = "dLV9Wyq26L_-JQxk6ferf-RT153LhOO";
+        final DefaultHttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST,
+                "http://localhost");
+        req.setDecoderResult(DecoderResult.SUCCESS);
+        req.headers().add(HttpHeaders.Names.CONTENT_TYPE, "multipart/form-data; boundary=" + boundary);
+        req.headers().add(HttpHeaders.Names.TRANSFER_ENCODING, HttpHeaders.Values.CHUNKED);
+
+        // Force to store all uploaded data on disk.
+        final DefaultHttpDataFactory diskFactory = new DefaultHttpDataFactory(true);
+        final String body =
+                "--" + boundary + "\r\n" +
+                "Content-Disposition: form-data; name=\"field\"\r\n" +
+                "\r\n" +
+                "secret-attribute\r\n" +
+                "--" + boundary + "\r\n" +
+                "Content-Disposition: form-data; name=\"file\"; filename=\"secret.txt\"\r\n" +
+                "Content-Type: text/plain\r\n" +
+                "\r\n" +
+                "secret-upload\r\n" +
+                "--" + boundary + "--\r\n";
+
+        final HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(diskFactory, req);
+        try {
+            decoder.offer(new DefaultLastHttpContent(Unpooled.copiedBuffer(body, CharsetUtil.UTF_8)));
+
+            // Pull the decoded data via next(): destroy() releases data that was not pulled yet on top of
+            // cleanFiles(), so data that is only looked up via getBodyHttpData(...) would be released twice.
+            assertTrue(decoder.hasNext());
+            InterfaceHttpData attribute = decoder.next();
+            assertEquals("field", attribute.getName());
+            assertTrue(attribute instanceof DiskAttribute);
+            assertOnlyOwnerCanAccess(((DiskAttribute) attribute).getFile());
+
+            assertTrue(decoder.hasNext());
+            InterfaceHttpData upload = decoder.next();
+            assertEquals("file", upload.getName());
+            assertTrue(upload instanceof DiskFileUpload);
+            assertEquals("secret-upload", ((DiskFileUpload) upload).getString(CharsetUtil.UTF_8));
+            assertOnlyOwnerCanAccess(((DiskFileUpload) upload).getFile());
+        } finally {
+            decoder.destroy();
+        }
+    }
+
+    private static void assertOnlyOwnerCanAccess(File file) throws IOException {
+        assertTrue(file.exists());
+        // POSIX permissions can only be inspected via java.nio.file which needs Java 7+.
+        assumeTrue(PlatformDependent.javaVersion() >= 7);
+        Path path = file.toPath();
+        assumeTrue(Files.getFileStore(path).supportsFileAttributeView(PosixFileAttributeView.class));
+        Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(path);
+        String message = file + " has permissions " + PosixFilePermissions.toString(permissions);
+        assertTrue(message, permissions.contains(PosixFilePermission.OWNER_READ));
+        assertTrue(message, permissions.contains(PosixFilePermission.OWNER_WRITE));
+        assertFalse(message, permissions.contains(PosixFilePermission.GROUP_READ));
+        assertFalse(message, permissions.contains(PosixFilePermission.GROUP_WRITE));
+        assertFalse(message, permissions.contains(PosixFilePermission.GROUP_EXECUTE));
+        assertFalse(message, permissions.contains(PosixFilePermission.OTHERS_READ));
+        assertFalse(message, permissions.contains(PosixFilePermission.OTHERS_WRITE));
+        assertFalse(message, permissions.contains(PosixFilePermission.OTHERS_EXECUTE));
+    }
+}
