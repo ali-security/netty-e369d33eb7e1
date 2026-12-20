@@ -1756,8 +1756,10 @@ public class HttpPostMultipartRequestDecoder implements InterfaceHttpPostRequest
                 sb.append(HttpConstants.SP);
             } else if (nextChar == HttpConstants.HT) {
                 sb.append(HttpConstants.SP);
-            } else if (nextChar == HttpConstants.DOUBLE_QUOTE) {
-                // nothing added, just removes it
+            } else if (nextChar == HttpConstants.DOUBLE_QUOTE || nextChar == HttpConstants.BACKSLASH) {
+                // nothing added, just removes double quote and backslash
+            } else if (nextChar < HttpConstants.SP || nextChar == HttpConstants.DEL) {
+                sb.append((char) HttpConstants.SP);
             } else {
                 sb.append(nextChar);
             }
