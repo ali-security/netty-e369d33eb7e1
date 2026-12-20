@@ -32,6 +32,20 @@ import static org.junit.Assert.*;
 
 public class HttpResponseDecoderTest {
 
+    @Test
+    public void testStatusWithoutReasonPhrase() {
+        String responseStr = "HTTP/1.1 200 \r\n" +
+                "Content-Length: 0\r\n\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpResponseDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(responseStr, CharsetUtil.US_ASCII)));
+        HttpResponse response = (HttpResponse) channel.readInbound();
+        assertTrue(response.getDecoderResult().isSuccess());
+        assertEquals(HttpResponseStatus.OK, response.getStatus());
+        HttpContent c = (HttpContent) channel.readInbound();
+        c.release();
+        assertFalse(channel.finish());
+    }
+
     /**
      * The size of headers should be calculated correctly even if a single header is split into multiple fragments.
      * @see <a href="https://github.com/netty/netty/issues/3445">#3445</a>
