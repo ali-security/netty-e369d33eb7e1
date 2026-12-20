@@ -661,4 +661,19 @@ public class HttpResponseDecoderTest {
         // .. even after the connection is closed.
         assertThat(channel.finish(), is(false));
     }
+
+    @Test
+    public void testWhitespace() {
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpResponseDecoder());
+        String requestStr = "HTTP/1.1 200 OK\r\n" +
+                "Transfer-Encoding : chunked\r\n" +
+                "Host: netty.io\r\n\r\n";
+
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpResponse response = (HttpResponse) channel.readInbound();
+        assertFalse(response.getDecoderResult().isFailure());
+        assertEquals(HttpHeaders.Values.CHUNKED, response.headers().get(HttpHeaders.Names.TRANSFER_ENCODING));
+        assertEquals("netty.io", response.headers().get(HttpHeaders.Names.HOST));
+        assertFalse(channel.finish());
+    }
 }
