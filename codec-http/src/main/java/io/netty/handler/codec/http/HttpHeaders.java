@@ -1169,6 +1169,10 @@ public abstract class HttpHeaders implements Iterable<Map.Entry<String, String>>
 
             //Check for prohibited characters.
             switch (character) {
+                case 0x1c:
+                case 0x1d:
+                case 0x1e:
+                case 0x1f:
                 case '\t': case '\n': case 0x0b: case '\f': case '\r':
                 case ' ':  case ',':  case ':':  case ';':  case '=':
                     throw new IllegalArgumentException(

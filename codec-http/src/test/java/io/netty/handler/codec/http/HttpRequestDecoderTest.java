@@ -16,6 +16,7 @@
 package io.netty.handler.codec.http;
 
 
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.CharsetUtil;
@@ -176,6 +177,89 @@ public class HttpRequestDecoderTest {
         channel.writeInbound(Unpooled.wrappedBuffer(request.getBytes(CharsetUtil.US_ASCII)));
         HttpRequest req = (HttpRequest) channel.readInbound();
         assertEquals("", req.headers().get("EmptyHeader"));
+    }
+
+    @Test
+    public void testHeaderNameStartsWithControlChar1c() {
+        testHeaderNameStartsWithControlChar(0x1c);
+    }
+
+    @Test
+    public void testHeaderNameStartsWithControlChar1d() {
+        testHeaderNameStartsWithControlChar(0x1d);
+    }
+
+    @Test
+    public void testHeaderNameStartsWithControlChar1e() {
+        testHeaderNameStartsWithControlChar(0x1e);
+    }
+
+    @Test
+    public void testHeaderNameStartsWithControlChar1f() {
+        testHeaderNameStartsWithControlChar(0x1f);
+    }
+
+    @Test
+    public void testHeaderNameStartsWithControlChar0c() {
+        testHeaderNameStartsWithControlChar(0x0c);
+    }
+
+    private void testHeaderNameStartsWithControlChar(int controlChar) {
+        ByteBuf requestBuffer = Unpooled.buffer();
+        requestBuffer.writeBytes(("GET /some/path HTTP/1.1\r\n" +
+                "Host: netty.io\r\n").getBytes(CharsetUtil.US_ASCII));
+        requestBuffer.writeByte(controlChar);
+        requestBuffer.writeBytes("Transfer-Encoding: chunked\r\n\r\n".getBytes(CharsetUtil.US_ASCII));
+        testInvalidHeaders0(requestBuffer);
+    }
+
+    @Test
+    public void testHeaderNameEndsWithControlChar1c() {
+        testHeaderNameEndsWithControlChar(0x1c);
+    }
+
+    @Test
+    public void testHeaderNameEndsWithControlChar1d() {
+        testHeaderNameEndsWithControlChar(0x1d);
+    }
+
+    @Test
+    public void testHeaderNameEndsWithControlChar1e() {
+        testHeaderNameEndsWithControlChar(0x1e);
+    }
+
+    @Test
+    public void testHeaderNameEndsWithControlChar1f() {
+        testHeaderNameEndsWithControlChar(0x1f);
+    }
+
+    @Test
+    public void testHeaderNameEndsWithControlChar0c() {
+        testHeaderNameEndsWithControlChar(0x0c);
+    }
+
+    private void testHeaderNameEndsWithControlChar(int controlChar) {
+        ByteBuf requestBuffer = Unpooled.buffer();
+        requestBuffer.writeBytes(("GET /some/path HTTP/1.1\r\n" +
+                "Host: netty.io\r\n").getBytes(CharsetUtil.US_ASCII));
+        requestBuffer.writeBytes("Transfer-Encoding".getBytes(CharsetUtil.US_ASCII));
+        requestBuffer.writeByte(controlChar);
+        requestBuffer.writeBytes(": chunked\r\n\r\n".getBytes(CharsetUtil.US_ASCII));
+        testInvalidHeaders0(requestBuffer);
+    }
+
+    @Test
+    public void testHeaderValueStartsWithControlChar() {
+        int[] controlChars = { 0x0b, 0x0c, 0x1c, 0x1d, 0x1e, 0x1f };
+        for (int controlChar : controlChars) {
+            ByteBuf requestBuffer = Unpooled.buffer();
+            requestBuffer.writeBytes(("GET /some/path HTTP/1.1\r\n" +
+                    "Host: netty.io\r\n").getBytes(CharsetUtil.US_ASCII));
+            requestBuffer.writeBytes("Transfer-Encoding:".getBytes(CharsetUtil.US_ASCII));
+            requestBuffer.writeByte(controlChar);
+            requestBuffer.writeBytes("chunked\r\n\r\n".getBytes(CharsetUtil.US_ASCII));
+            testInvalidHeaders0(requestBuffer);
+        }
     }
 
     @Test
@@ -637,11 +721,15 @@ public class HttpRequestDecoderTest {
     }
 
     private static void testInvalidHeaders0(String requestStr) {
+        testInvalidHeaders0(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII));
+    }
+
+    private static void testInvalidHeaders0(ByteBuf requestBuffer) {
         EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
-        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        assertTrue(channel.writeInbound(requestBuffer));
         HttpRequest request = (HttpRequest) channel.readInbound();
+        assertThat(request.getDecoderResult().cause(), instanceOf(IllegalArgumentException.class));
         assertTrue(request.getDecoderResult().isFailure());
-        assertTrue(request.getDecoderResult().cause() instanceof IllegalArgumentException);
         assertFalse(channel.finish());
     }
 }
