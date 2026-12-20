@@ -1032,4 +1032,50 @@ public class HttpResponseDecoderTest {
         assertTrue(response.getDecoderResult().isFailure());
         assertFalse(channel.finish());
     }
+
+    @Test
+    public void mustRejectChunkSizeWithIllegalWhitespaceOrExtraTokens() {
+        String[] chunkSizeLines = {
+            "",
+            "5 ",
+            " 5",
+            "5 c",
+            "5 x",
+            "5 c;foo=bar",
+            "  5 c",
+            "  5 x",
+            "  5 c;foo=bar",
+        };
+        for (String chunkSizeLine : chunkSizeLines) {
+            String str = "HTTP/1.1 200 OK\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                chunkSizeLine + "\r\n" + // malformed chunk size
+                "GPOST\r\n" +
+                "0\r\n" +
+                "\r\n" +
+                "HTTP/1.1 200 smuggled\r\n" +
+                "Host: example\r\n" +
+                "\r\n";
+
+            EmbeddedChannel channel = new EmbeddedChannel(new HttpResponseDecoder());
+            assertTrue(channel.writeInbound(Unpooled.copiedBuffer(str, CharsetUtil.US_ASCII)));
+
+            // The message headers parse fine.
+            HttpResponse message = (HttpResponse) channel.readInbound();
+            assertTrue(message.getDecoderResult().isSuccess());
+            assertEquals(HttpVersion.HTTP_1_1, message.getProtocolVersion());
+            assertEquals(HttpResponseStatus.OK, message.getStatus());
+
+            // But the malformed chunk-size line must be rejected, not truncated at the whitespace.
+            HttpContent content = (HttpContent) channel.readInbound();
+            assertTrue("'" + chunkSizeLine + "'", content.getDecoderResult().isFailure());
+            assertTrue(content.getDecoderResult().cause().getMessage(),
+                    content.getDecoderResult().cause().getMessage().contains("chunk size"));
+            content.release();
+
+            // Nothing after the failed chunk may be surfaced as a second, smuggled message.
+            assertFalse(channel.finish());
+        }
+    }
 }
