@@ -1260,6 +1260,102 @@ public class HttpRequestDecoderTest {
         assertFalse(channel.finish());
     }
 
+    @Test
+    public void testNonCrlfControlBytesPrecedingRequestLineAreRejected() {
+        // RFC 9112 §2.2: servers SHOULD ignore "at least one empty line (CRLF)" before the
+        // request-line.  Non-CRLF control bytes are not part of this robustness allowance
+        // and must not be silently swallowed.
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+
+        ByteBuf buf = Unpooled.buffer();
+        buf.writeByte(0x00);   // NUL  — not an empty CRLF line
+        buf.writeByte(0x01);   // SOH  — not an empty CRLF line
+        buf.writeBytes(
+                "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".getBytes(CharsetUtil.US_ASCII));
+
+        channel.writeInbound(buf);
+        HttpRequest req = (HttpRequest) channel.readInbound();
+
+        DecoderResult decoderResult = req.getDecoderResult();
+        assertTrue("Non-CRLF control bytes before the request-line must not be silently skipped",
+                decoderResult.isFailure());
+        assertThat(decoderResult.cause(), instanceOf(InvalidLineSeparatorException.class));
+
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testNonCrlfControlBytesAfterEmptyLinesPrecedingRequestLineAreRejected() {
+        // The empty CRLF lines and the control byte arrive in separate reads.
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertFalse(channel.writeInbound(Unpooled.copiedBuffer("\r\n\r\n", CharsetUtil.US_ASCII)));
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(
+                "\tGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", CharsetUtil.US_ASCII)));
+        HttpRequest req = (HttpRequest) channel.readInbound();
+        assertTrue(req.getDecoderResult().isFailure());
+        assertThat(req.getDecoderResult().cause(), instanceOf(InvalidLineSeparatorException.class));
+        assertNull(channel.readInbound());
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testNonCrlfControlBytesPrecedingPipelinedRequestLineAreRejected() {
+        // A control byte smuggled in front of a pipelined request must not be silently dropped.
+        String requestStr = "GET /first HTTP/1.1\r\n" +
+                "Host: example.com\r\n\r\n" +
+                "\u000bGET /second HTTP/1.1\r\n" +
+                "Host: example.com\r\n\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest first = (HttpRequest) channel.readInbound();
+        assertFalse(first.getDecoderResult().isFailure());
+        assertEquals("/first", first.getUri());
+        LastHttpContent last = (LastHttpContent) channel.readInbound();
+        assertFalse(last.getDecoderResult().isFailure());
+        last.release();
+        HttpRequest second = (HttpRequest) channel.readInbound();
+        assertTrue(second.getDecoderResult().isFailure());
+        assertThat(second.getDecoderResult().cause(), instanceOf(InvalidLineSeparatorException.class));
+        assertNull(channel.readInbound());
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testEmptyLinesPrecedingRequestLineAreIgnored() {
+        String requestStr = "\r\n\r\n" +
+                "GET /some/path HTTP/1.1\r\n" +
+                "Host: example.com\r\n\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest req = (HttpRequest) channel.readInbound();
+        assertFalse(req.getDecoderResult().isFailure());
+        assertEquals("/some/path", req.getUri());
+        assertEquals("example.com", req.headers().get(HttpHeaders.Names.HOST));
+        LastHttpContent last = (LastHttpContent) channel.readInbound();
+        assertFalse(last.getDecoderResult().isFailure());
+        last.release();
+        assertNull(channel.readInbound());
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testControlBytesPrecedingRequestLineIgnoredWithoutStrictLineParsing() {
+        String requestStr = "\u0000\u0001\t \r\n" +
+                "GET /some/path HTTP/1.1\r\n" +
+                "Host: example.com\r\n\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(
+                new HttpRequestDecoder(HttpObjectDecoder.RFC9112_TRANSFER_ENCODING, false));
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest req = (HttpRequest) channel.readInbound();
+        assertFalse(req.getDecoderResult().isFailure());
+        assertEquals("/some/path", req.getUri());
+        LastHttpContent last = (LastHttpContent) channel.readInbound();
+        assertFalse(last.getDecoderResult().isFailure());
+        last.release();
+        assertNull(channel.readInbound());
+        assertFalse(channel.finish());
+    }
+
     private static void testInvalidHeaders0(String requestStr) {
         testInvalidHeaders0(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII));
     }
