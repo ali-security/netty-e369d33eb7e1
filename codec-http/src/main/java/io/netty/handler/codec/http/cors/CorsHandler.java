@@ -137,7 +137,9 @@ public class CorsHandler extends ChannelDuplexHandler {
     }
 
     private static void setVaryHeader(final HttpResponse response) {
-        response.headers().set(VARY, ORIGIN);
+        if (!response.headers().containsValue(VARY, ORIGIN, true)) {
+            response.headers().add(VARY, ORIGIN);
+        }
     }
 
     private static void setAnyOrigin(final HttpResponse response) {

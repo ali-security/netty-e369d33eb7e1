@@ -15,17 +15,21 @@
  */
 package io.netty.handler.codec.http.cors;
 
+import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponse;
 import org.junit.Test;
 
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.Callable;
 
 import static io.netty.handler.codec.http.HttpHeaders.Names.*;
@@ -35,6 +39,9 @@ import static io.netty.handler.codec.http.HttpResponseStatus.OK;
 import static io.netty.handler.codec.http.HttpVersion.*;
 import static org.hamcrest.CoreMatchers.*;
 import static org.hamcrest.MatcherAssert.*;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class CorsHandlerTest {
 
@@ -262,6 +269,68 @@ public class CorsHandlerTest {
         assertThat(request.refCnt(), is(0));
     }
 
+    @Test
+    public void varyHeaderIsAppended() {
+        CorsConfig config = CorsConfig.withAnyOrigin().allowCredentials().build();
+        EmbeddedChannel channel = new EmbeddedChannel(new CorsHandler(config),
+                new SimpleChannelInboundHandler<Object>() {
+                    @Override
+                    protected void channelRead0(ChannelHandlerContext ctx, Object msg) {
+                        HttpResponse response = new DefaultFullHttpResponse(HTTP_1_1, OK, Unpooled.buffer(0));
+                        response.headers().set(VARY, ACCEPT_ENCODING);
+                        ctx.writeAndFlush(response);
+                    }
+                });
+        FullHttpRequest request = createHttpRequest(GET);
+        request.headers().set(ORIGIN, "http://localhost:7777");
+        assertFalse(channel.writeInbound(request));
+
+        FullHttpResponse response = (FullHttpResponse) channel.readOutbound();
+
+        List<String> varyHeaders = response.headers().getAll(VARY);
+        assertThat(varyHeaders, hasItems(ACCEPT_ENCODING, ORIGIN));
+
+        response.release();
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void varyHeaderIsAppendedForConfiguredOrigin() {
+        final String origin = "http://localhost:8888";
+        final List<String> varyHeaders = varyHeadersFor(CorsConfig.withOrigin(origin).build(), origin,
+                ACCEPT_ENCODING);
+        assertThat(varyHeaders, hasItems(ACCEPT_ENCODING, ORIGIN));
+        assertEquals(2, varyHeaders.size());
+    }
+
+    @Test
+    public void varyHeaderOriginIsNotDuplicated() {
+        final String origin = "http://localhost:7777";
+        final CorsConfig config = CorsConfig.withAnyOrigin().allowCredentials().build();
+
+        assertEquals(Collections.singletonList(ORIGIN), varyHeadersFor(config, origin, ORIGIN));
+
+        final String combined = "accept-encoding, origin";
+        assertEquals(Collections.singletonList(combined), varyHeadersFor(config, origin, combined));
+    }
+
+    private static List<String> varyHeadersFor(final CorsConfig config,
+                                               final String origin,
+                                               final String existingVary) {
+        final EmbeddedChannel channel = new EmbeddedChannel(new CorsHandler(config), new VaryHandler(existingVary));
+        final FullHttpRequest request = createHttpRequest(GET);
+        request.headers().set(ORIGIN, origin);
+        assertFalse(channel.writeInbound(request));
+
+        final FullHttpResponse response = (FullHttpResponse) channel.readOutbound();
+        assertThat(response.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN), is(origin));
+        final List<String> varyHeaders = response.headers().getAll(VARY);
+
+        assertTrue(response.release());
+        assertFalse(channel.finish());
+        return varyHeaders;
+    }
+
     private static HttpResponse simpleRequest(final CorsConfig config, final String origin) {
         return simpleRequest(config, origin, null);
     }
@@ -306,6 +375,21 @@ public class CorsHandlerTest {
 
     private static FullHttpRequest createHttpRequest(HttpMethod method) {
         return new DefaultFullHttpRequest(HTTP_1_1, method, "/info");
+    }
+
+    private static final class VaryHandler extends SimpleChannelInboundHandler<Object> {
+        private final String vary;
+
+        VaryHandler(final String vary) {
+            this.vary = vary;
+        }
+
+        @Override
+        protected void channelRead0(ChannelHandlerContext ctx, Object msg) {
+            final HttpResponse response = new DefaultFullHttpResponse(HTTP_1_1, OK, Unpooled.buffer(0));
+            response.headers().set(VARY, vary);
+            ctx.writeAndFlush(response);
+        }
     }
 
     private static class EchoHandler extends SimpleChannelInboundHandler<Object> {
