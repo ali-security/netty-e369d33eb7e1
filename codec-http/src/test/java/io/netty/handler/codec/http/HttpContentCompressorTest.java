@@ -18,11 +18,15 @@ package io.netty.handler.codec.http;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.DecoderException;
 import io.netty.handler.codec.compression.ZlibWrapper;
 import io.netty.handler.codec.http.HttpHeaders.Names;
 import io.netty.handler.codec.http.HttpHeaders.Values;
 import io.netty.util.CharsetUtil;
+import io.netty.util.ReferenceCountUtil;
 import org.junit.Test;
+
+import java.util.Queue;
 
 import static org.hamcrest.CoreMatchers.*;
 import static org.junit.Assert.*;
@@ -290,6 +294,75 @@ public class HttpContentCompressorTest {
         assertThat(res.content().toString(CharsetUtil.US_ASCII), is(""));
         assertEquals("Netty", res.trailingHeaders().get("X-Test"));
         assertThat(ch.readOutbound(), is(nullValue()));
+    }
+
+    @Test
+    public void testPipelinedRequestsAreBoundedByDefaultMaxPipelineDepth() {
+        EmbeddedChannel ch = new EmbeddedChannel(new HttpContentCompressor());
+        for (int i = 0; i < HttpContentEncoder.DEFAULT_MAX_PIPELINE_DEPTH; i++) {
+            assertTrue(ch.writeInbound(newRequest()));
+        }
+
+        try {
+            ch.writeInbound(newRequest());
+            fail();
+        } catch (DecoderException expected) {
+            // expected
+        }
+
+        finishAndReleaseAll(ch);
+    }
+
+    @Test
+    public void testMaxPipelineDepthIsConfigurable() {
+        EmbeddedChannel ch = new EmbeddedChannel(new HttpContentCompressor(6, 15, 8, 2));
+        assertTrue(ch.writeInbound(newRequest()));
+        assertTrue(ch.writeInbound(newRequest()));
+
+        try {
+            ch.writeInbound(newRequest());
+            fail();
+        } catch (DecoderException expected) {
+            // expected
+        }
+
+        finishAndReleaseAll(ch);
+    }
+
+    @Test
+    public void testPipelineDepthIsReleasedWhenResponsesAreWritten() {
+        EmbeddedChannel ch = new EmbeddedChannel(new HttpContentCompressor(6, 15, 8, 1));
+        for (int i = 0; i < 3; i++) {
+            assertTrue(ch.writeInbound(newRequest()));
+            FullHttpResponse res = new DefaultFullHttpResponse(
+                    HttpVersion.HTTP_1_1, HttpResponseStatus.OK,
+                    Unpooled.copiedBuffer("Hello, World", CharsetUtil.US_ASCII));
+            assertTrue(ch.writeOutbound(res));
+            releaseAll(ch.outboundMessages());
+            releaseAll(ch.inboundMessages());
+        }
+        finishAndReleaseAll(ch);
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testInvalidMaxPipelineDepth() {
+        new HttpContentCompressor(6, 15, 8, 0);
+    }
+
+    private static void finishAndReleaseAll(EmbeddedChannel ch) {
+        ch.finish();
+        releaseAll(ch.inboundMessages());
+        releaseAll(ch.outboundMessages());
+    }
+
+    private static void releaseAll(Queue<Object> queue) {
+        for (;;) {
+            Object msg = queue.poll();
+            if (msg == null) {
+                break;
+            }
+            ReferenceCountUtil.release(msg);
+        }
     }
 
     private static FullHttpRequest newRequest() {
