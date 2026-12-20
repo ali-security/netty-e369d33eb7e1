@@ -128,6 +128,7 @@ public class WebSocketRequestBuilder {
                 .uri("/test")
                 .host("server.example.com")
                 .upgrade(WEBSOCKET.toLowerCase())
+                .connection(UPGRADE)
                 .key("dGhlIHNhbXBsZSBub25jZQ==")
                 .origin("http://example.com")
                 .version13()
